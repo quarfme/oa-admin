@@ -397,6 +397,14 @@ var OA = (function () {
 
   function handle(req, ctx) {
     var store = ctx.store, user = ctx.user, isAdmin = user.role === 'admin';
+    function sessionView(sess) {
+      var marks = {};
+      if (sess.id) store.all('Attendance').forEach(function (a) { if (a.sessionId === sess.id) marks[a.athleteId] = { present: truthy(a.present), by: a.updatedBy, at: a.updatedAt }; });
+      var roster = store.all('Athletes').filter(function (a) { return truthy(a.active) || marks[a.id]; })
+        .map(function (a) { var m = marks[a.id]; return { id: a.id, name: a.name, programme: a.programme, active: truthy(a.active), present: !!(m && m.present), by: m ? m.by : '', at: m ? m.at : '' }; })
+        .sort(byName);
+      return { session: sess, monthStatus: monthStatus(store, monthOf(sess.date)), roster: roster };
+    }
     var action = req.action, p = req.payload || {};
     if (ADMIN[action] && !isAdmin) fail('Admin only.');
 
@@ -436,17 +444,20 @@ var OA = (function () {
         return { id: s.id, existed: false };
       }
 
+      case 'session.open': {
+        // open a register by date + programme without creating anything; the session is created on the first tick
+        if (!isDate(p.date)) fail('Bad date.');
+        if (PROGRAMMES.indexOf(p.programme) < 0) fail('Bad programme.');
+        if (p.date > ctx.today) fail('Cannot open a future session.');
+        var found = store.all('Sessions').filter(function (s) { return s.date === p.date && s.programme === p.programme; })[0];
+        return sessionView(found || { id: '', date: p.date, programme: p.programme, status: 'HELD', note: '' });
+      }
+
       case 'session.get': {
         var sess = store.all('Sessions').filter(function (s) { return s.id === p.id; })[0];
         if (!sess) fail('Session not found.');
-        var marks = {};
-        store.all('Attendance').forEach(function (a) { if (a.sessionId === sess.id) marks[a.athleteId] = { present: truthy(a.present), by: a.updatedBy, at: a.updatedAt }; });
-        var roster = store.all('Athletes').filter(function (a) { return truthy(a.active) || marks[a.id]; })
-          .map(function (a) { var m = marks[a.id]; return { id: a.id, name: a.name, programme: a.programme, active: truthy(a.active), present: !!(m && m.present), by: m ? m.by : '', at: m ? m.at : '' }; })
-          .sort(byName);
-        return { session: sess, monthStatus: monthStatus(store, monthOf(sess.date)), roster: roster };
+        return sessionView(sess);
       }
-
       case 'session.setStatus': {
         var ss = store.all('Sessions').filter(function (s) { return s.id === p.id; })[0];
         if (!ss) fail('Session not found.');
@@ -470,8 +481,20 @@ var OA = (function () {
       }
 
       case 'attendance.set': {
-        var sx = store.all('Sessions').filter(function (s) { return s.id === p.sessionId; })[0];
+        var sx = p.sessionId ? store.all('Sessions').filter(function (s) { return s.id === p.sessionId; })[0] : null;
+        if (!sx && isDate(p.date) && PROGRAMMES.indexOf(p.programme) >= 0) {
+          // offline-safe: identify the session by date + programme and create it on the first tick
+          sx = store.all('Sessions').filter(function (s) { return s.date === p.date && s.programme === p.programme; })[0];
+          if (!sx) {
+            if (p.date > ctx.today) fail('Cannot take attendance for a future date.');
+            requireOpen(store, monthOf(p.date));
+            sx = { id: newId('S'), date: p.date, programme: p.programme, status: 'HELD', note: '', createdBy: user.email, createdAt: ctx.now };
+            store.append('Sessions', sx);
+            log(ctx, 'session.create', sx);
+          }
+        }
         if (!sx) fail('Session not found.');
+        p.sessionId = sx.id;
         if (sx.status === 'CANCELLED') fail('Session is marked cancelled.');
         requireOpen(store, monthOf(sx.date));
         var ath = store.all('Athletes').filter(function (a) { return a.id === p.athleteId; })[0];
@@ -481,7 +504,7 @@ var OA = (function () {
           { present: val, updatedBy: user.email, updatedAt: ctx.now });
         if (!n) store.append('Attendance', { sessionId: p.sessionId, athleteId: p.athleteId, present: val, updatedBy: user.email, updatedAt: ctx.now });
         log(ctx, 'attendance.set', { date: sx.date, programme: sx.programme, athlete: ath.name, present: !!p.present });
-        return { ok: true };
+        return { ok: true, sessionId: sx.id };
       }
 
       case 'athletes.save': {

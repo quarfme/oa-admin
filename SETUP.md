@@ -66,6 +66,11 @@ With `config.js` left empty, the app runs in **DEMO MODE**: fake athletes, and n
 - ℹ️ For info only (no action needed): scheduled days with no attendance taken, and registers opened with nobody ticked. Both are treated as cancelled.
 - ⚠️ checks include: an athlete in another programme's session, an inactive athlete marked present, a family group with only one member (likely a typo), near-identical names, and siblings with different billing numbers.
 
+## Signal and sign-in
+- No signal at the track? Keep ticking. Ticks are saved on the phone and a gold "to sync" badge appears in the header; they send automatically once the phone is back online. Don't sign out while the badge shows.
+- Screens show the last loaded copy instantly, then refresh.
+- Each coach signs in with Google once; the app then stays signed in for 60 days of non-use (renewed automatically while in use). Disabling a coach in Settings cuts off their access immediately.
+
 ## Updating the app later
 - **Front end:** commit to GitHub. Phones pick up the update on the next open.
 - **Apps Script:** paste the new code → **Deploy → Manage deployments → ✏️ → Version: New version** → Deploy. The URL stays the same.

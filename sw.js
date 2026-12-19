@@ -1,5 +1,5 @@
 // Caches the app shell only. All data requests go live to the server (never cached).
-var CACHE = 'oa-admin-v6';
+var CACHE = 'oa-admin-v7';
 var SHELL = ['./', 'index.html', 'style.css', 'app.js', 'logic.js', 'demo-store.js', 'config.js', 'manifest.json', 'icons/icon-192.png'];
 self.addEventListener('install', function (e) { e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(SHELL); })); self.skipWaiting(); });
 self.addEventListener('activate', function (e) {

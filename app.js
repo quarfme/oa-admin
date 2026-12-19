@@ -3,7 +3,7 @@
   'use strict';
   var CFG = window.OA_CONFIG || {};
   var DEMO = !CFG.API_URL;
-  var TOKEN_KEY = 'oa-idtoken';
+  var TOKEN_KEY = 'oa-session';
   var state = { me: null, month: null };
   var $view = document.getElementById('view');
 
@@ -41,39 +41,105 @@
   $('#modal').addEventListener('click', function (e) { if (e.target.id === 'modal') closeModal(); });
 
   // ---------- API ----------
+  var QUEUE_KEY = 'oa-queue', CACHE_PREFIX = 'oa-c:';
+  function lsGet(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  function netError(msg) { var e = new Error(msg || 'No connection'); e.offline = true; return e; }
+
+  function demoCall(action, payload) {
+    return new Promise(function (resolve, reject) {
+      setTimeout(function () {
+        try {
+          var store = DemoStore.load(sgDate());
+          var role = localStorage.getItem('oa-demo-role') || 'admin';
+          var res = OA.handle({ action: action, payload: payload || {} }, { store: store, user: { email: 'demo@example.com', name: 'Demo', role: role }, today: sgDate(), now: sgNow() });
+          DemoStore.save(store);
+          resolve(JSON.parse(JSON.stringify(res)));
+        } catch (e) { reject(e); }
+      }, 120);
+    });
+  }
+  function post(body) {
+    return fetch(CFG.API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) })
+      .catch(function () { throw netError(); })
+      .then(function (r) { return r.json().catch(function () { throw new Error('Server error — try again.'); }); });
+  }
+  function rawCall(action, payload) {
+    if (DEMO) return demoCall(action, payload);
+    if (navigator.onLine === false) return Promise.reject(netError());
+    return post({ action: action, payload: payload || {}, session: getToken() }).then(function (j) {
+      if (j.ok) return j.data;
+      var e = new Error(j.message || 'Request failed');
+      if (j.error === 'AUTH' || j.error === 'NOT_ALLOWED') { e.auth = true; localStorage.removeItem(TOKEN_KEY); setTimeout(showSignIn.bind(null, j.message), 0); }
+      throw e;
+    });
+  }
+
+  // Attendance ticks are queued on the phone when there is no signal, then sent in order once back online.
+  function queue() { return lsGet(QUEUE_KEY) || []; }
+  function tickKey(p) { return (p.sessionId || (p.date + '|' + p.programme)) + '|' + p.athleteId; }
+  function enqueue(payload) {
+    var q = queue().filter(function (x) { return tickKey(x) !== tickKey(payload); });
+    q.push(payload); lsSet(QUEUE_KEY, q); syncBadge();
+  }
+  var flushing = false;
+  function flushQueue() {
+    if (DEMO || flushing || !getToken()) return;
+    var q = queue(); if (!q.length) return syncBadge();
+    flushing = true;
+    (function next() {
+      var q2 = queue(); if (!q2.length) { flushing = false; syncBadge(); return; }
+      rawCall('attendance.set', q2[0]).then(function () {
+        lsSet(QUEUE_KEY, queue().slice(1)); syncBadge(); next();
+      }).catch(function (e) {
+        if (e.offline || e.auth) { flushing = false; syncBadge(); return; }
+        lsSet(QUEUE_KEY, queue().slice(1)); toast('A tick could not be saved: ' + errMsg(e), true); next();
+      });
+    })();
+  }
+  window.addEventListener('online', function () { syncBadge(); flushQueue(); });
+  window.addEventListener('offline', syncBadge);
+  setInterval(flushQueue, 20000);
+  function syncBadge() {
+    var b = document.getElementById('sync'); if (!b) return;
+    var n = DEMO ? 0 : queue().length, off = !DEMO && navigator.onLine === false;
+    b.hidden = !n && !off;
+    b.textContent = off ? (n ? 'Offline · ' + n + ' to sync' : 'Offline') : n + ' to sync';
+  }
+
   function api(action, payload) {
-    if (DEMO) {
-      return new Promise(function (resolve, reject) {
-        setTimeout(function () {
-          try {
-            var store = DemoStore.load(sgDate());
-            var role = localStorage.getItem('oa-demo-role') || 'admin';
-            var res = OA.handle({ action: action, payload: payload || {} }, { store: store, user: { email: 'demo@example.com', name: 'Demo', role: role }, today: sgDate(), now: sgNow() });
-            DemoStore.save(store);
-            resolve(JSON.parse(JSON.stringify(res)));
-          } catch (e) { reject(e); }
-        }, 120);
+    if (action === 'attendance.set' && !DEMO) {
+      if (queue().length) { enqueue(payload); flushQueue(); return Promise.resolve({ queued: true }); }
+      return rawCall(action, payload).catch(function (e) {
+        if (e.offline) { enqueue(payload); return { queued: true }; }
+        throw e;
       });
     }
-    return fetch(CFG.API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action: action, payload: payload || {}, token: getToken() }) })
-      .then(function (r) { return r.json(); })
-      .then(function (j) {
-        if (j.ok) return j.data;
-        if (j.error === 'AUTH' || j.error === 'NOT_ALLOWED') { localStorage.removeItem(TOKEN_KEY); setTimeout(showSignIn.bind(null, j.message), 0); }
-        throw new Error(j.message || 'Request failed');
-      });
+    return rawCall(action, payload).then(function (d) { if (queue().length) flushQueue(); return d; });
   }
-  function errMsg(e) { return String(e && e.message || e).replace(/^DUPLICATE_NAME:/, ''); }
+
+  // Show the last copy straight away, then refresh from the server. onData(data, isCached)
+  function live(key, fetchFn, onData, onError) {
+    var k = CACHE_PREFIX + key, hit = DEMO ? null : lsGet(k), shown = !!hit;
+    if (hit) onData(hit, true);
+    fetchFn().then(function (d) {
+      lsSet(k, d);
+      if (!shown || JSON.stringify(d) !== JSON.stringify(hit)) onData(d, false);
+    }).catch(function (e) {
+      if (shown && e.offline) return syncBadge();
+      if (onError) onError(e); else toast(errMsg(e), true);
+    });
+  }
+  function clearCache() {
+    Object.keys(localStorage).forEach(function (k) { if (k.indexOf(CACHE_PREFIX) === 0) localStorage.removeItem(k); });
+  }
+  function errMsg(e) { return e && e.offline ? 'No connection — showing the last saved copy.' : String(e && e.message || e).replace(/^DUPLICATE_NAME:/, ''); }
 
   // ---------- auth ----------
+  // Google sign-in happens once; the server then issues an app session that lasts 60 days and renews while in use.
   function getToken() {
-    var t = localStorage.getItem(TOKEN_KEY);
-    if (!t) return null;
-    try {
-      var payload = JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-      if (payload.exp * 1000 < Date.now() + 60000) { localStorage.removeItem(TOKEN_KEY); return null; }
-    } catch (e) { return null; }
-    return t;
+    var s = lsGet(TOKEN_KEY);
+    return s && s.session && s.exp > Date.now() ? s.session : null;
   }
   function loadGis(cb) {
     if (window.google && google.accounts) return cb();
@@ -86,13 +152,21 @@
     $view.innerHTML = '<div class="signin"><h2>Sign in</h2><p class="muted">Use the Google account your admin added.</p>' +
       (msg ? '<p class="pill red">' + esc(msg) + '</p>' : '') + '<div id="gbtn" style="display:inline-block;margin-top:14px"></div></div>';
     loadGis(function () {
-      google.accounts.id.initialize({ client_id: CFG.GOOGLE_CLIENT_ID, auto_select: true, callback: function (r) { localStorage.setItem(TOKEN_KEY, r.credential); start(); } });
+      google.accounts.id.initialize({ client_id: CFG.GOOGLE_CLIENT_ID, auto_select: true, callback: function (r) {
+        post({ action: 'auth.session', token: r.credential }).then(function (j) {
+          if (!j.ok) throw new Error(j.message || 'Sign-in failed');
+          lsSet(TOKEN_KEY, { session: j.data.session, exp: j.data.exp, email: j.data.email });
+          start(); flushQueue();
+        }).catch(function (e) { showSignIn(errMsg(e)); });
+      } });
       google.accounts.id.renderButton(document.getElementById('gbtn'), { theme: 'filled_blue', size: 'large', shape: 'pill', text: 'signin_with' });
       google.accounts.id.prompt();
     });
   }
   function signOut() {
-    localStorage.removeItem(TOKEN_KEY);
+    var t = getToken();
+    if (t) post({ action: 'auth.logout', session: t }).catch(function () {});
+    localStorage.removeItem(TOKEN_KEY); localStorage.removeItem(QUEUE_KEY); clearCache();
     if (window.google && google.accounts) google.accounts.id.disableAutoSelect();
     state.me = null; showSignIn();
   }
@@ -115,14 +189,17 @@
 
   function start() {
     if (!DEMO && !getToken()) return showSignIn();
-    api('me').then(function (me) {
+    var booted = false;
+    live('me', function () { return api('me'); }, function (me) {
+      if (state.me && state.me.user.email !== me.user.email) clearCache();
       state.me = me;
       state.month = state.month || me.today.slice(0, 7);
       $('#who').textContent = (me.user.name || me.user.email) + (me.isAdmin ? ' · admin' : ' · coach');
       $('#tabs').hidden = false;
       $$('#tabs .admin').forEach(function (a) { a.hidden = !me.isAdmin; });
-      route();
-    }).catch(function (e) { if (DEMO || getToken()) $view.innerHTML = '<p class="pad">⛔ ' + esc(errMsg(e)) + '</p><p class="pad"><button onclick="location.reload()">Retry</button></p>'; });
+      if (!booted) { booted = true; route(); }
+      syncBadge(); flushQueue();
+    }, function (e) { if (DEMO || getToken()) $view.innerHTML = '<p class="pad">⛔ ' + esc(errMsg(e)) + '</p><p class="pad"><button onclick="location.reload()">Retry</button></p>'; });
   }
 
   function monthStepper(onChange) {
@@ -142,35 +219,43 @@
   }
 
   // ---------- Attendance ----------
+  function sessKey(date, programme) { return date + '_' + programme; }
+  function queuedFor(date, programme) {
+    return queue().filter(function (q) { return q.date === date && q.programme === programme; });
+  }
   function viewAttendance() {
+    var month = state.month;
     $view.innerHTML = monthStepper(viewAttendance) + '<p class="muted">Loading…</p>';
-    api('sessions.list', { month: state.month }).then(function (d) {
+    live('sessions:' + month, function () { return api('sessions.list', { month: month }); }, function (d) {
+      if (state.month !== month || !/^#?(attendance)?$/.test(location.hash)) return;
       var locked = d.status === 'FINALISED', today = state.me.today;
-      var rows = d.sessions.map(function (s) { return { date: s.date, programme: s.programme, id: s.id, status: s.status, present: s.present }; })
-        .concat(d.missing.map(function (m) { return { date: m.date, programme: m.programme, id: '', status: 'NONE', present: 0 }; }))
-        .sort(function (a, b) { return a.date < b.date ? 1 : a.date > b.date ? -1 : a.programme.localeCompare(b.programme); });
+      var rows = d.sessions.map(function (s) { return { date: s.date, programme: s.programme, status: s.status, present: s.present }; })
+        .concat(d.missing.map(function (m) { return { date: m.date, programme: m.programme, status: 'NONE', present: 0 }; }));
+      if (today.slice(0, 7) === month && !locked) { // today's scheduled sessions may be missing from an old cached copy
+        queue().forEach(function (q) {
+          if (q.date.slice(0, 7) === month && !rows.some(function (r) { return r.date === q.date && r.programme === q.programme; })) rows.push({ date: q.date, programme: q.programme, status: 'HELD', present: 0 });
+        });
+      }
+      rows.sort(function (a, b) { return a.date < b.date ? 1 : a.date > b.date ? -1 : a.programme.localeCompare(b.programme); });
       var h = monthStepper(viewAttendance);
       if (locked) h += '<div class="banner ok">🔒 Finalised — read only</div>';
       h += rows.length ? '<div class="list">' + rows.map(function (r, i) {
-        var right;
-        if (r.status === 'CANCELLED') right = '<span class="pill grey">Cancelled</span>';
+        var right, pend = queuedFor(r.date, r.programme).length;
+        if (pend) right = '<span class="pill blue">Waiting to sync</span>';
+        else if (r.status === 'CANCELLED') right = '<span class="pill grey">Cancelled</span>';
         else if (r.status === 'NONE') right = r.date === today && !locked ? '<span class="pill go">Take attendance ›</span>' : '<span class="pill grey">Not taken · cancelled</span>';
         else if (!r.present) right = '<span class="pill grey">Nobody ticked · cancelled</span>';
         else right = '<span class="pill blue">' + r.present + ' present</span>';
-        var dim = r.status !== 'HELD' && !(r.status === 'NONE' && r.date === today) ? ' dim' : '';
+        var dim = !pend && r.status !== 'HELD' && !(r.status === 'NONE' && r.date === today) ? ' dim' : '';
         return '<button class="item' + dim + '" data-i="' + i + '"><div class="grow"><b>' + fmtDate(r.date) + '</b> <span class="muted">' + r.programme + '</span></div>' + right + '</button>';
       }).join('') + '</div>' : '<p class="muted pad">No sessions this month.</p>';
       if (!locked) h += '<button class="link" id="extra">＋ Extra session (not on schedule)</button>';
       $view.innerHTML = h;
       $$('[data-i]').forEach(function (b) {
-        b.onclick = function () {
-          var r = rows[+b.dataset.i];
-          if (r.id) location.hash = '#session-' + r.id;
-          else if (!locked) createSession(r.date, r.programme);
-        };
+        b.onclick = function () { var r = rows[+b.dataset.i]; location.hash = '#session-' + sessKey(r.date, r.programme); };
       });
       var ex = $('#extra'); if (ex) ex.onclick = newSessionDialog;
-    }).catch(function (e) { toast(errMsg(e), true); });
+    });
   }
   function newSessionDialog() {
     var progs = state.me.programmes;
@@ -179,16 +264,32 @@
       '<button id="nsGo" class="primary" style="width:100%;margin-top:14px">Open register</button>');
     var prog = progs[0];
     $$('[data-prog]', body).forEach(function (b) { b.onclick = function () { prog = b.dataset.prog; $$('[data-prog]', body).forEach(function (x) { x.classList.toggle('primary', x === b); }); }; });
-    $('#nsGo').onclick = function () { createSession($('#nsDate').value, prog); };
-  }
-  function createSession(date, programme) {
-    api('session.create', { date: date, programme: programme }).then(function (r) { closeModal(); location.hash = '#session-' + r.id; })
-      .catch(function (e) { toast(errMsg(e), true); });
+    $('#nsGo').onclick = function () {
+      var dt = $('#nsDate').value;
+      if (!dt || dt > state.me.today) return toast('Pick today or an earlier date.', true);
+      closeModal(); location.hash = '#session-' + sessKey(dt, prog);
+    };
   }
 
-  function viewSession(id) {
+  function viewSession(key) {
+    var cut = String(key || '').lastIndexOf('_'), date = key.slice(0, cut), programme = key.slice(cut + 1);
+    var cacheKey = 'session:' + key, touched = false, d = null;
     $view.innerHTML = '<p class="muted">Loading…</p>';
-    api('session.get', { id: id }).then(function (d) {
+    function fromRoster() { // offline and never opened before: build the register from the last athlete list seen
+      var roster = lsGet(CACHE_PREFIX + 'roster');
+      if (!roster) return null;
+      return { session: { id: '', date: date, programme: programme, status: 'HELD', note: '' }, monthStatus: 'OPEN',
+        roster: roster.map(function (a) { return { id: a.id, name: a.name, programme: a.programme, active: a.active, present: false }; }) };
+    }
+    function show(data) {
+      if (touched || location.hash !== '#session-' + key) return;
+      d = JSON.parse(JSON.stringify(data));
+      queuedFor(date, programme).forEach(function (q) { d.roster.forEach(function (a) { if (a.id === q.athleteId) a.present = !!q.present; }); });
+      lsSet(CACHE_PREFIX + 'roster', d.roster.filter(function (a) { return a.active; }).map(function (a) { return { id: a.id, name: a.name, programme: a.programme, active: true }; }));
+      draw();
+    }
+    function save() { lsSet(CACHE_PREFIX + cacheKey, d); }
+    function draw() {
       var s = d.session, locked = d.monthStatus === 'FINALISED', cancelled = s.status === 'CANCELLED';
       var showAll = false, filter = '', flashId = '';
       function render() {
@@ -207,17 +308,21 @@
         $$('.ath', $('#roster')).forEach(function (el) {
           el.onclick = function () {
             if (el.classList.contains('busy')) return;
+            touched = true;
             var a = d.roster.filter(function (x) { return x.id === el.dataset.id; })[0];
-            a.present = !a.present; flashId = a.present ? a.id : ''; render(); flashId = '';
+            a.present = !a.present; flashId = a.present ? a.id : ''; render(); flashId = ''; save();
             var me = $('.ath[data-id="' + a.id + '"]'); if (me) me.classList.add('busy');
-            api('attendance.set', { sessionId: s.id, athleteId: a.id, present: a.present })
-              .then(function () { var e2 = $('.ath[data-id="' + a.id + '"]'); if (e2) e2.classList.remove('busy'); })
-              .catch(function (e) { a.present = !a.present; render(); toast('Not saved: ' + errMsg(e), true); });
+            api('attendance.set', { sessionId: s.id, date: s.date, programme: s.programme, athleteId: a.id, present: a.present })
+              .then(function (r) {
+                if (r && r.sessionId && !s.id) { s.id = r.sessionId; save(); }
+                var e2 = $('.ath[data-id="' + a.id + '"]'); if (e2) e2.classList.remove('busy');
+              })
+              .catch(function (e) { a.present = !a.present; save(); render(); toast('Not saved: ' + errMsg(e), true); });
           };
         });
       }
-      var h = '<a href="#attendance" class="back">‹ Attendance</a>' +
-        '<div class="row" style="align-items:baseline"><h2 class="grow">' + s.programme + ' · ' + fmtDate(s.date) + '</h2><div id="count"></div></div>' +
+      $view.innerHTML = '<a href="#attendance" class="back">‹ Attendance</a>' +
+        '<div class="row" style="align-items:baseline"><h2 class="grow">' + esc(s.programme) + ' · ' + fmtDate(s.date) + '</h2><div id="count"></div></div>' +
         (locked ? '<div class="banner ok">🔒 Finalised — read only</div>' : '') +
         (cancelled ? '<div class="banner warn">Marked cancelled' + (s.note ? ': ' + esc(s.note) : '') + ' — not billed</div>' : '') +
         '<input id="q" placeholder="Search" style="margin-bottom:8px">' +
@@ -225,11 +330,15 @@
         (!locked ? '<details class="more"><summary>More options</summary>' +
           '<label class="check"><input type="checkbox" id="all"> Show athletes from other programmes</label>' +
           '</details>' : '');
-      $view.innerHTML = h;
       $('#q').oninput = function () { filter = this.value.toLowerCase().trim(); render(); };
       var all = $('#all'); if (all) all.onchange = function () { showAll = this.checked; render(); };
       render();
-    }).catch(function (e) { toast(errMsg(e), true); });
+    }
+    live(cacheKey, function () { return api('session.open', { date: date, programme: programme }); }, show, function (e) {
+      var fb = e.offline && fromRoster();
+      if (fb) { show(fb); toast('No connection — ticks will be saved on this phone and synced later.'); }
+      else toast(errMsg(e), true);
+    });
   }
 
   // ---------- Billing ----------
@@ -238,21 +347,23 @@
       return '<tr><td>' + esc(r.name) + '</td><td>' + r.sessions + '</td><td>' + m$(r.rawC) + '</td><td>' + (r.discC ? '-' + m$(r.discC) : '') + '</td><td>' + (r.miscC ? m$(r.miscC) : '') + '</td><td><b>' + m$(r.payC) + '</b></td></tr>';
     }).join('') + '</table></div>';
   }
-  function stPill(u) { return u.note ? '<span class="pill red">Resend</span>' : u.paidAt ? '<span class="pill blue">Paid</span>' : u.sentAt ? '<span class="pill grey">Sent</span>' : ''; }
+  function stPill(u) { return (u.note ? '<span class="pill red">Resend</span> ' : '') + ''; }
   function section(title, right, body, open) {
     return '<details class="sec"' + (open ? ' open' : '') + '><summary><span class="grow">' + title + '</span><span class="muted">' + right + '</span></summary>' + body + '</details>';
   }
 
   function viewBilling() {
     $view.innerHTML = monthStepper(viewBilling) + '<p class="muted">Loading…</p>';
-    Promise.all([api('billing.preview', { month: state.month }), api('athletes.list')]).then(function (res) {
+    var month = state.month;
+    live('billing:' + month, function () { return Promise.all([api('billing.preview', { month: month }), api('athletes.list')]); }, function (res) {
+      if (state.month !== month || location.hash !== '#billing') return;
       var d = res[0], athletes = res[1], b = d.billing, a = d.audit, fin = d.status === 'FINALISED', T = b.totals.All;
       var notOpen = a.errors.some(function (x) { return /Month not over/.test(x); });
       var errs = a.errors.filter(function (x) { return !/Month not over/.test(x); });
       var h = monthStepper(viewBilling);
 
       if (fin) h += '<div class="banner ok row" style="padding:6px 6px 6px 14px"><span class="grow">🔒 Finalised</span><button class="danger" id="unlock" style="min-height:36px;padding:4px 12px;font-size:14px">Unlock month</button></div>';
-      else if (notOpen) h += '<div class="banner info">Ready to bill ' + fmtDate(OA.nextMonthFirst(state.month)) + '</div>';
+      else if (notOpen) h += '<div class="banner info">Billing opens ' + fmtDate(OA.nextMonthFirst(state.month)) + '</div>';
       else h += '<div class="banner ' + (errs.length ? 'bad' : 'ok ready') + '">' + (errs.length ? '⚠️ Review required' : 'Ready to Bill') + '</div>';
 
       h += '<div class="figs"><div><span>Payable</span><b>' + m$(T.payC) + '</b></div><div><span>Sessions</span><b>' + T.sessions + '</b></div><div><span>Cap discounts</span><b>' + m$(T.discC) + '</b></div></div>';
@@ -263,16 +374,17 @@
 
       if (fin) {
         var sentN = d.sendList.filter(function (u) { return u.sentAt; }).length, paidN = d.sendList.filter(function (u) { return u.paidAt; }).length;
-        h += '<h3>Bills <span class="muted small" id="billCount">' + sentN + '/' + d.sendList.length + ' sent · ' + paidN + ' paid</span></h3><p class="small muted" style="margin:-4px 0 8px">Sent bills: tap the circle or name to mark paid, tap again to undo. Tap the amount to see the bill.</p><div class="list">' + d.sendList.map(function (u) {
+        h += '<div class="billhead"><span>Paid</span></div><div class="list bills">' + d.sendList.map(function (u) {
           var st = stPill(u);
-          return '<div class="unit">' + (u.sentAt ? '<input type="checkbox" class="paybox" aria-label="Paid" data-pk="' + esc(u.unitKey) + '"' + (u.paidAt ? ' checked' : '') + '>' : '<input type="checkbox" class="pick" value="' + esc(u.unitKey) + '" checked>') +
-            '<details class="grow"><summary><span class="grow paytap" data-pt="' + esc(u.unitKey) + '">' + esc(u.label) + '</span> <span class="stp">' + st + '</span> <b>$' + esc(u.amount) + '</b><span class="chev">›</span></summary>' +
+          return '<div class="unit"><input type="checkbox" class="paybox" data-pk="' + esc(u.unitKey) + '" aria-label="Paid: ' + esc(u.label) + '"' + (u.paidAt ? ' checked' : '') + '>' +
+            '<details class="grow"><summary><span class="grow">' + esc(u.label) + '</span> <span class="stp">' + st + '</span> <b>$' + esc(u.amount) + '</b><span class="chev">›</span></summary>' +
             '<div class="small muted" style="margin-top:6px">' + esc(u.contactName) + ' · ' + prettyPhone(u.phone) + (u.note ? '<br>' + esc(u.note) : '') + '</div><pre class="msg">' + esc(u.message) + '</pre>' +
-            '<div class="row" style="margin-top:8px"><button data-paid="' + esc(u.unitKey) + '" data-v="' + (u.paidAt ? '0' : '1') + '">' + (u.paidAt ? 'Mark unpaid' : 'Mark paid') + '</button>' +
-            (u.sentAt ? '<button data-unsent="' + esc(u.unitKey) + '">Mark not sent</button>' : '') + '</div></details></div>';
-        }).join('') + '</div>' + (d.sendList.some(function (u) { return !u.sentAt; }) ? '<button class="primary wide" id="startSend">Bill</button>' : '');
+            
+            (u.sentAt ? '<div class="row" style="margin-top:8px"><button data-unsent="' + esc(u.unitKey) + '">Mark not billed</button></div>' : '') + '</details></div>';
+        }).join('') + '</div>' + (d.sendList.some(function (u) { return !u.sentAt; }) ? '<button class="primary wide" id="startSend">Start Billing</button>' : '');
       }
 
+      if (!fin) {
       h += section('Junior', b.lists.Junior.length + ' · ' + m$(b.totals.Junior.payC), billTable(b.lists.Junior));
       h += section('Primary', b.lists.Primary.length + ' · ' + m$(b.totals.Primary.payC), billTable(b.lists.Primary));
       if (b.lists.Other.length) h += section('No programme', b.lists.Other.length, billTable(b.lists.Other), true);
@@ -288,6 +400,7 @@
         '<div class="row" style="margin-top:6px"><input id="mDesc" class="grow" placeholder="e.g. Competition entry"><input id="mAmt" inputmode="decimal" placeholder="$" style="width:80px"></div>' +
         '<button id="mAdd" class="wide" style="margin-top:6px">Add charge</button></div>';
       h += section('Misc charges', d.misc.length + ' · ' + m$(T.miscC), miscBody);
+      }
 
       if (!fin && !notOpen) h += '<button class="primary wide" id="finalise"' + (errs.length ? ' disabled' : '') + '>Finalise ' + OA.monthLabel(state.month) + '</button>';
       $view.innerHTML = h;
@@ -322,9 +435,10 @@
             delete el.dataset.busy;
             u.paidAt = v ? 'yes' : '';
             $('.stp', row).innerHTML = stPill(u);
+            var pc = $('.paychip', row); if (pc) pc.className = 'pill paychip ' + (v ? 'go' : 'off');
             $$('[data-paid]', row).forEach(function (bt) { bt.dataset.v = v ? '0' : '1'; bt.textContent = v ? 'Mark unpaid' : 'Mark paid'; });
             var sN = d.sendList.filter(function (x) { return x.sentAt; }).length, pN = d.sendList.filter(function (x) { return x.paidAt; }).length;
-            $('#billCount').textContent = sN + '/' + d.sendList.length + ' sent · ' + pN + ' paid';
+            var bc = $('#billCount'); if (bc) bc.textContent = sN + '/' + d.sendList.length + ' sent · ' + pN + ' paid';
             toast((v ? 'Paid: ' : 'Unpaid: ') + u.label);
           }).catch(function (e2) { delete el.dataset.busy; if (box) box.checked = !v; toast(errMsg(e2), true); });
       }
@@ -335,17 +449,24 @@
           setPaid(u.unitKey, !u.paidAt, el.closest('.unit'));
         };
       });
+      $$('.unit').forEach(function (row) {
+        row.addEventListener('click', function (e) {
+          var c = e.target.closest('.paychip'); if (!c) return;
+          e.preventDefault(); e.stopPropagation();
+          var u = d.sendList.filter(function (x) { return x.unitKey === c.dataset.pc; })[0];
+          setPaid(u.unitKey, !u.paidAt, row);
+        });
+      });
       $$('.paybox').forEach(function (cb) {
         cb.onchange = function () { setPaid(cb.dataset.pk, cb.checked, cb.closest('.unit')); };
       });
       $$('[data-unsent]').forEach(function (bt) { bt.onclick = function () { api('billing.markSent', { month: state.month, unitKey: bt.dataset.unsent, value: false }).then(viewBilling).catch(function (e) { toast(errMsg(e), true); }); }; });
-      var ss = $('#startSend');
+      var ss = $('#startSend'), shownAt = Date.now();
       if (ss) ss.onclick = function () {
-        var keys = $$('.pick').filter(function (c) { return c.checked; }).map(function (c) { return c.value; });
-        if (!keys.length) return toast('Tick at least one bill.', true);
-        sendFlow(d.sendList.filter(function (u) { return keys.indexOf(u.unitKey) >= 0; }));
+        if (Date.now() - shownAt < 900) return; // ignore a stray tap carried over from Finalise
+        sendFlow(d.sendList.filter(function (u) { return !u.sentAt; }));
       };
-    }).catch(function (e) { toast(errMsg(e), true); });
+    });
   }
 
   // Demo only: a mock WhatsApp screen so the flow can be tried without leaving the app
@@ -373,7 +494,7 @@
   function sendFlow(queue) {
     var i = 0, sentCount = 0;
     function step() {
-      if (i >= queue.length) { closeModal(); toast(sentCount + ' marked sent'); viewBilling(); return; }
+      if (i >= queue.length) { closeModal(); toast(sentCount + ' billed'); viewBilling(); return; }
       var u = queue[i];
       var url = 'https://wa.me/' + OA.normPhone(u.phone) + '?text=' + encodeURIComponent(u.message);
       var body = modal('<div class="small muted">Bill ' + (i + 1) + ' of ' + queue.length + '</div><h2>' + esc(u.label) + ' · $' + esc(u.amount) + '</h2>' +
@@ -397,7 +518,8 @@
   // ---------- Athletes ----------
   function viewAthletes() {
     $view.innerHTML = '<p class="muted">Loading…</p>';
-    api('athletes.list').then(function (list) {
+    live('athletes', function () { return api('athletes.list'); }, function (list) {
+      if (location.hash !== '#athletes') return;
       var q = '', showInactive = false;
       function render() {
         var nOff = list.filter(function (a) { return !OA.truthy(a.active); }).length, ai = $('#ai');
@@ -416,7 +538,7 @@
       $('#aq').oninput = function () { q = this.value.toLowerCase().trim(); render(); };
       $('#ai').onclick = function () { showInactive = !showInactive; render(); };
       render();
-    }).catch(function (e) { toast(errMsg(e), true); });
+    });
   }
 
   function viewAthlete(id) {
